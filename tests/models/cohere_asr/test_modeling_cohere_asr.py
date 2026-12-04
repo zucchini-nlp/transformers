@@ -21,9 +21,9 @@ from transformers.audio_utils import load_audio
 from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
 
 from ..._helpers import floats_tensor, random_attention_mask
+from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...generation.test_utils import GenerationTesterMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 

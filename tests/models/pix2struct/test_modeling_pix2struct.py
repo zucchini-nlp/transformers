@@ -374,7 +374,7 @@ class Pix2StructModelTester(ModelTesterConfigMixin):
 
         return config, input_ids, attention_mask, flattened_patches
 
-    def get_config(self, text_config, vision_config):
+    def get_config(self):
         return Pix2StructConfig(
             text_config=self.text_model_tester.get_config().to_dict(),
             vision_config=self.vision_model_tester.get_config().to_dict(),

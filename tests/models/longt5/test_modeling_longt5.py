@@ -891,11 +891,7 @@ class LongT5EncoderOnlyModelTester(ModelTesterConfigMixin):
             global_block_size=self.global_block_size,
         )
 
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config,  input_ids,  attention_mask
 
     def create_and_check_model(
         self,

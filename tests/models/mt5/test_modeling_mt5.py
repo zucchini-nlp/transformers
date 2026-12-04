@@ -698,11 +698,7 @@ class MT5EncoderOnlyModelTester(ModelTesterConfigMixin):
             is_encoder_decoder=self.is_encoder_decoder,
         )
 
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config,  input_ids,  attention_mask
 
     def create_and_check_model(
         self,
