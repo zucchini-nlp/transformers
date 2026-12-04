@@ -43,12 +43,11 @@ if is_torch_available():
 
     from transformers import Deimv2ForObjectDetection, Deimv2Model
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
-    _test_eager_matches_sdpa_inference,
-    floats_tensor,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
@@ -1299,8 +1298,7 @@ class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
             ("cuda", True, torch.bfloat16): 3e-2,
             ("cuda", True, torch.float16): 5e-3,
         }
-        _test_eager_matches_sdpa_inference(
-            self,
+        self._test_eager_matches_sdpa_inference(
             name,
             torch_dtype,
             padding_side,

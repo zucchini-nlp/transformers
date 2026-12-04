@@ -406,7 +406,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                     self.assertTrue(compare_state_dicts(state_dict, load_state_dict(path)))
 
     def test_save_load_keys_to_ignore_on_save(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
