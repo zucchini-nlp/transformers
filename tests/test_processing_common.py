@@ -1867,6 +1867,37 @@ class ProcessorTesterMixin:
         # The token repeated the most is the one holding the embeddings
         return [max(Counter(ids).values(), default=0) for ids in replacement_ids]
 
+    def test_mm_token_type_ids(self):
+        if not hasattr(self.processor_class, "_get_num_multimodal_tokens"):
+            self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
+
+        # Only image processors have both backends, so don't apply it to the other components
+        processor = self.processor_class.from_pretrained(self.tmpdirname)
+        if processor.tokenizer.pad_token_id is None:
+            processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
+
+        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
+        image_inputs = []
+        for h, w in image_sizes:
+            image_inputs.append(np.random.randint(255, size=(h, w, 3), dtype=np.uint8))
+
+        image_token = getattr(self, "image_token", "")
+        text = [f"This is an image {image_token}"] * len(image_inputs)
+        inputs = processor(
+            text=text,
+            images=image_inputs,
+            **self.num_image_tokens_images_kwargs,
+            padding=True,
+            return_mm_token_type_ids=True,
+            return_tensors="pt",
+        )
+
+        num_image_tokens_from_call = inputs["mm_token_type_ids"].sum(-1).tolist()
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(
+            image_sizes=image_sizes, **self.num_image_tokens_images_kwargs
+        )
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+
     def test_get_num_multimodal_tokens_matches_processor_call(self):
         "Tests that the helper used internally in vLLM works correctly with every image processor backend"
 
