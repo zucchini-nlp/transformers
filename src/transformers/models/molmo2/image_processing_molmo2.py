@@ -183,7 +183,7 @@ def build_resized_image(
     resized = resized.permute(0, 2, 3, 1).unsqueeze(1)
     # The per-patch index grid depends only on the (shared) shape, so it is built once.
     patches_per_side = crop_size // image_patch_size
-    resized_index_grid = torch.arange(patches_per_side**2, dtype=torch.int32, device=images.device).reshape(
+    resized_index_grid = torch.arange(patches_per_side**2, dtype=torch.int32, device="cpu").reshape(
         patches_per_side, patches_per_side
     )
     return resized, resized_index_grid
@@ -260,7 +260,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         )
 
         patch_index_grid = torch.arange(
-            tiling_h * tiling_w * crop_patches * crop_patches, dtype=torch.int32, device=images.device
+            tiling_h * tiling_w * crop_patches * crop_patches, dtype=torch.int32, device="cpu"
         ).reshape(tiling_h, tiling_w, crop_patches, crop_patches)
         if left_margin:
             patch_index_grid[1:, :, :left_margin, :] = -1

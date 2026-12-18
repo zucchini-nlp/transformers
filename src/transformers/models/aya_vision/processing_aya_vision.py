@@ -81,18 +81,6 @@ class AyaVisionProcessor(ProcessorMixin):
         self.tile_global_token = tile_global_token
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.img_patch_token)
 
-    @property
-    def image_token_ids(self) -> list[int]:
-        return self.tokenizer.convert_tokens_to_ids(
-            [
-                self.img_patch_token,
-                self.tile_token,
-                self.tile_global_token,
-                self.start_of_img_token,
-                self.end_of_img_token,
-            ]
-        )
-
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         num_patches = image_inputs["num_patches"][image_idx]
         img_patches_per_tile = (self.img_size // self.patch_size) ** 2

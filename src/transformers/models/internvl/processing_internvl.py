@@ -65,10 +65,6 @@ class InternVLProcessor(ProcessorMixin):
             f"(?P<image>{re.escape(self.image_token)})|(?P<video>{re.escape(self.video_token)})"
         )
 
-    @property
-    def image_token_ids(self) -> list[int]:
-        return [self.image_token_id, self.start_image_token_id, self.end_image_token_id]
-
     @auto_docstring
     def __call__(
         self,

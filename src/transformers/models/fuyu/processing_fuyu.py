@@ -221,10 +221,6 @@ class FuyuProcessor(ProcessorMixin):
         self.image_newline_id = vocab["|NEWLINE|"]
         super().__init__(image_processor=image_processor, tokenizer=tokenizer)
 
-    @property
-    def image_token_ids(self) -> list[int]:
-        return [self.image_newline_id, self.image_token_id]
-
     @auto_docstring
     def __call__(
         self,

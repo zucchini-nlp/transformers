@@ -80,10 +80,6 @@ class PixtralProcessor(ProcessorMixin):
         self.image_break_token_id = tokenizer.convert_tokens_to_ids(self.image_break_token)
         self.image_end_token_id = tokenizer.convert_tokens_to_ids(self.image_end_token)
 
-    @property
-    def image_token_ids(self) -> list[int]:
-        return [self.image_token_id, self.image_break_token_id, self.image_end_token_id]
-
     def _process_images(self, images, **images_kwargs):
         images_kwargs["patch_size"] = self.patch_size * self.spatial_merge_size
         return super()._process_images(images, **images_kwargs)

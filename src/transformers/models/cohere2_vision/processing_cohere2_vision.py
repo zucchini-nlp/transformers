@@ -41,17 +41,6 @@ class Cohere2VisionProcessor(ProcessorMixin):
         self.img_line_break_token = tokenizer.img_line_break_token
         self.image_token_id = tokenizer.image_token_id
 
-    @property
-    def image_token_ids(self) -> list[int]:
-        return self.tokenizer.convert_tokens_to_ids(
-            [
-                self.image_token,
-                self.boi_token,
-                self.eoi_token,
-                self.img_line_break_token,
-            ]
-        )
-
     def validate_inputs(self, images=None, text=None, **kwargs):
         if text is None:
             raise ValueError("You have to specify text.")
