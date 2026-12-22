@@ -645,6 +645,8 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("unlimited_ocr", "UnlimitedOcrModel"),
         ("uvdoc", "UVDocModel"),
         ("vaultgemma", "VaultGemmaModel"),
+        ("vggt_omega", "VggtOmegaModel"),
+        ("vggt_omega", "VggtOmegaModel"),
         ("vibevoice", "VibeVoiceForConditionalGeneration"),
         ("vibevoice_acoustic_tokenizer", "VibeVoiceAcousticTokenizerModel"),
         ("vibevoice_acoustic_tokenizer_decoder", "VibeVoiceAcousticTokenizerDecoderModel"),
@@ -1162,6 +1164,7 @@ MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING_NAMES = OrderedDict(
         ("swinv2", "Swinv2ForImageClassification"),
         ("textnet", "TextNetForImageClassification"),
         ("timm_wrapper", "TimmWrapperForImageClassification"),
+        ("vggt_omega", "VggtOmegaForImageClassification"),
         ("vit", "ViTForImageClassification"),
         ("vit_msn", "ViTMSNForImageClassification"),
     ]
@@ -2128,6 +2131,7 @@ MODEL_FOR_BACKBONE_MAPPING_NAMES = OrderedDict(
         ("tipsv2", "Tipsv2VisionBackbone"),
         ("tipsv2_vision_model", "Tipsv2VisionBackbone"),
         ("uvdoc_backbone", "UVDocBackbone"),
+        ("vggt_omega", "VggtOmegaBackbone"),
         ("vitdet", "VitDetBackbone"),
         ("vitpose_backbone", "VitPoseBackbone"),
     ]

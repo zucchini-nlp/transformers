@@ -811,6 +811,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("uvdoc", "UVDocConfig"),
         ("uvdoc_backbone", "UVDocBackboneConfig"),
         ("vaultgemma", "VaultGemmaConfig"),
+        ("vggt_omega", "VggtOmegaConfig"),
         ("vibevoice", "VibeVoiceConfig"),
         ("vibevoice_acoustic_tokenizer", "VibeVoiceAcousticTokenizerConfig"),
         ("vibevoice_asr", "VibeVoiceAsrConfig"),

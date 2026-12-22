@@ -1169,6 +1169,8 @@
         title: UperNet
       - local: model_doc/uvdoc
         title: UVDoc
+      - local: model_doc/vggt_omega
+        title: VggtOmega
       - local: model_doc/videomt
         title: VidEoMT
       - local: model_doc/vit
