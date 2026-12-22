@@ -48,6 +48,7 @@ class VggtOmegaModelOutput(BaseModelOutput):
 @auto_docstring
 @dataclass
 class VggtOmegaModelOutputForDepthPrediction(BaseModelOutput):
+    camera_and_register_tokens: torch.Tensor | None = None
     pose_encodings: torch.Tensor | None = None
     depth: torch.Tensor | None = None
     depth_conf: torch.Tensor | None = None
@@ -209,8 +210,9 @@ class VggtOmegaAttention(nn.Module):
         key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
-        query_states = self.q_norm(query_states)
-        key_states = self.k_norm(key_states)
+        if self.config.use_qk_norm:
+            query_states = self.q_norm(query_states)
+            key_states = self.k_norm(key_states)
 
         if position_embeddings is not None:
             cos, sin = position_embeddings
@@ -399,8 +401,9 @@ class VggtOmegaPreTrainedModel(PreTrainedModel):
             init.copy_(module.camera_token, camera_token)
             init.copy_(module.register_token, register_token)
         elif isinstance(module, VggtOmegaPositionEmbedding):
-            inv_freq = module.compute_inv_freq(module.config.hidden_size, module.config.theta)
-            init.copy_(module.inv_freq, inv_freq)
+            for dim in module.config.out_channels:
+                inv_freq = module.compute_inv_freq(dim, module.config.theta)
+                init.copy_(getattr(module, f"inv_freq_{dim}"), inv_freq)
 
 
 @auto_docstring
@@ -410,10 +413,12 @@ class VggtOmegaModel(VggtOmegaPreTrainedModel):
         self.config = config
         self.patch_size = self.config.backbone_config.patch_size
         self.backbone = AutoModel.from_config(config.backbone_config)
-        self.intraframe_layers = [VggtOmegaEncoderLayer(config) for _ in range(config.num_hidden_layers)]
-        self.interframe_layers = [
-            VggtOmegaAlternatingEncoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)
-        ]
+        self.intraframe_layers = nn.ModuleList(
+            [VggtOmegaEncoderLayer(config) for _ in range(config.num_hidden_layers)]
+        )
+        self.interframe_layers = nn.ModuleList(
+            [VggtOmegaAlternatingEncoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
+        )
 
         self.rotary_emb = VggtOmegaRotaryEmbedding(config)
         self.camera_token = nn.Parameter(torch.empty(1, 2, 1, config.hidden_size))
@@ -442,7 +447,7 @@ class VggtOmegaModel(VggtOmegaPreTrainedModel):
     @auto_docstring
     def forward(
         self,
-        pixel_values: torch.Tensor | None = None,
+        pixel_values: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> VggtOmegaModelOutput:
@@ -519,22 +524,26 @@ class VggtOmegaPositionEmbedding(nn.Module):
     def __init__(self, config: VggtOmegaDenseHeadConfig):
         super().__init__()
         self.config = config
-        self.inv_freq = nn.Buffer(self.compute_inv_freq(config.hidden_size, config.theta), persistent=False)
+        for dim in config.out_channels:
+            inv_freq = self.compute_inv_freq(dim, config.theta)
+            setattr(self, f"inv_freq_{dim}", nn.Buffer(inv_freq, persistent=False))
 
     @staticmethod
-    def compute_inv_freq(embed_dim: int, theta: float) -> torch.Tensor:
-        spatial_dim = embed_dim // 2
+    def compute_inv_freq(out_channels: int, theta: float) -> torch.Tensor:
+        spatial_dim = out_channels // 2
         return 1.0 / (theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
 
     def forward(self, hiden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         # (..., 2, embed_dim // 4): the same frequencies for rows (index 0) and columns (index 1)
-        freqs = position_ids[..., None].float() * self.inv_freq
+        dim = hiden_states.shape[1]
+        inv_freq = getattr(self, f"inv_freq_{dim}")
+        freqs = position_ids[..., None].float() * inv_freq
         cos, sin = freqs.cos(), freqs.sin()
-        pos_embeds = torch.cat([sin, cos], dim=-1) * self.config.pos_embed_ratio
-        return hiden_states + pos_embeds
+        pos_embeds = torch.cat([sin, cos], dim=-1).flatten(-2) * self.config.pos_embed_ratio
+        return hiden_states + pos_embeds.permute(2, 0, 1)
 
 
-def get_normalized_vision_position_ids(width: int, height: int, dtype=None, device=None) -> torch.Tensor:
+def get_normalized_vision_position_ids(height: int, width: int, dtype=None, device=None) -> torch.Tensor:
     """
     Create a normalized UV grid of shape (width, height, 2).
 
@@ -663,9 +672,9 @@ class VggtOmegaDenseHead(VggtOmegaPreTrainedModel):
         self.depth_proj = nn.Conv2d(config.fusion_hidden_size, self.final_shuffle_factor**2, kernel_size=1)
         self.depth_proj_conf = nn.Conv2d(config.fusion_hidden_size, self.final_shuffle_factor**2, kernel_size=1)
 
-    def forward(self, hidden_states: list[torch.Tensor], image_sizes: torch.Tensor) -> torch.Tensor:
-        patch_h, patch_w = image_sizes[0] // self.patch_size, image_sizes[1] // self.patch_size
-        position_ids = get_normalized_vision_position_ids(image_sizes[1], image_sizes[0])
+    def forward(self, hidden_states: list[torch.Tensor], height: int, width: int) -> torch.Tensor:
+        patch_h, patch_w = height // self.config.patch_size, width // self.config.patch_size
+        position_ids = get_normalized_vision_position_ids(patch_h, patch_w)
 
         multi_scale_features = []
         for feature_idx, x in enumerate(hidden_states):
@@ -680,10 +689,9 @@ class VggtOmegaDenseHead(VggtOmegaPreTrainedModel):
             x = self.scratch_layers[feature_idx](x)
             multi_scale_features.append(x)
 
-        multi_scale_features = multi_scale_features.reverse()
         out = None
-        for i, feature in enumerate(multi_scale_features):
-            size = multi_scale_features[i + 1].shape[2:] if i + 1 < len(multi_scale_features) else feature.shape[2:]
+        for i, feature in reversed(list(enumerate(multi_scale_features))):
+            size = multi_scale_features[i - 1].shape[2:] if i - 1 > 0 else feature.shape[2:]
             if out is None:
                 out = self.refine_layers[i](feature, size=size)
             else:
@@ -713,6 +721,7 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
         super().__init__(config)
 
         self.model = VggtOmegaModel(config)
+        self.patch_token_start = config.num_register_tokens + 1
         self.out_indices = self.config.out_indices
         self.camera_head = VggtOmegaCameraHead(config.camera_head_config)
         self.dense_head = VggtOmegaDenseHead(config.dense_head_config)
@@ -726,12 +735,13 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> VggtOmegaModelOutputForDepthPrediction:
-        batch_size, num_frames = pixel_values.shape[:2]
+        batch_size, num_frames, _, height, width = pixel_values.shape
         outputs = self.model(
             pixel_values,
             attention_mask=attention_mask,
-            output_hidden_states=self.out_indices,
-            output_frame_hidden_states=self.out_indices,
+            # FIXME: filter with `self.out_indices` and decorators
+            output_hidden_states=True,
+            output_frame_hidden_states=True,
             **kwargs,
         )
 
@@ -740,11 +750,14 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
             for idx, (frame_hidden, hidden) in enumerate(zip(outputs.frame_hidden_states, outputs.hidden_states))
             if idx in self.out_indices
         ]
+        patch_tokens = [state[:, :, self.patch_token_start:] for state in combined_filtered_states]
 
-        pose_encodings = self.camera_head(combined_filtered_states[-1])
-        depth, depth_conf = self.dense_head(combined_filtered_states)
+        camera_and_register_tokens = combined_filtered_states[-1][:, :, :self.patch_token_start]
+        pose_encodings = self.camera_head(camera_and_register_tokens)
+        depth, depth_conf = self.dense_head(patch_tokens, height=height, width=width)
 
         return VggtOmegaModelOutputForDepthPrediction(
+            camera_and_register_tokens=camera_and_register_tokens,
             pose_encodings=pose_encodings,
             depth=depth,
             depth_conf=depth_conf,
