@@ -455,9 +455,10 @@ class VggtOmegaDinoModel(VggtOmegaDinoPreTrainedModel):
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
+        height, width = pixel_values.shape[2:]
         pixel_values = pixel_values.to(self.embeddings.patch_embeddings.weight.dtype)
         hidden_states = self.embeddings(pixel_values)
-        position_ids = self.precompute_positions().to(hidden_states.device)
+        position_ids = self.precompute_positions(height, width).to(device=hidden_states.device)
         position_embeddings = self.rotary_emb(pixel_values, position_ids)
 
         encoder_outputs: BaseModelOutput = self.model(hidden_states, position_embeddings=position_embeddings, **kwargs)
@@ -470,12 +471,7 @@ class VggtOmegaDinoModel(VggtOmegaDinoPreTrainedModel):
             attentions=encoder_outputs.attentions,
         )
 
-    def precompute_positions(self):
-        height, width = (
-            self.config.image_size
-            if isinstance(self.config.image_size, Iterable)
-            else (self.config.image_size, self.config.image_size)
-        )
+    def precompute_positions(self, height, width):
         patch_height, patch_width = (
             self.config.patch_size
             if isinstance(self.config.patch_size, Iterable)

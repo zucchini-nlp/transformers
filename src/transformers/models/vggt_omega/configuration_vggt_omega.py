@@ -121,6 +121,7 @@ class VggtOmegaCameraHeadConfig(PreTrainedConfig):
     layerscale_value (<fill_type>):
         <fill_docstring>
     """
+
     model_type = "vggt_omega_camera_head"
 
     hidden_size: int = 2048
@@ -152,6 +153,7 @@ class VggtOmegaDenseHeadConfig(PreTrainedConfig):
     theta (<fill_type>):
         <fill_docstring>
     """
+
     model_type = "vggt_omega_dense_head"
 
     patch_size: int = 16
