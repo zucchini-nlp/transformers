@@ -647,6 +647,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("vaultgemma", "VaultGemmaModel"),
         ("vggt_omega", "VggtOmegaModel"),
         ("vggt_omega", "VggtOmegaModel"),
+        ("vggt_omega_dino", "VggtOmegaDinoModel"),
         ("vibevoice", "VibeVoiceForConditionalGeneration"),
         ("vibevoice_acoustic_tokenizer", "VibeVoiceAcousticTokenizerModel"),
         ("vibevoice_acoustic_tokenizer_decoder", "VibeVoiceAcousticTokenizerDecoderModel"),

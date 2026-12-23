@@ -173,6 +173,96 @@ _MODEL_TO_CONVERSION_PATTERN = {
 
 def _build_checkpoint_conversion_mapping():
     mapping = {
+        "vggt_omega": [
+            # Backbone
+            WeightRenaming(
+                r"aggregator\.patch_embed\.patch_embed\.proj\.", "model.backbone.embeddings.patch_embeddings."
+            ),
+            WeightRenaming(r"aggregator\.patch_embed\.storage_tokens", "model.backbone.embeddings.register_tokens"),
+            WeightRenaming(r"aggregator\.patch_embed\.cls_token", "model.backbone.embeddings.cls_token"),
+            WeightRenaming(r"aggregator\.patch_embed\.mask_token", "model.backbone.embeddings.mask_token"),
+            WeightRenaming(r"aggregator\.patch_embed\.norm\.", "model.backbone.norm."),
+            WeightRenaming(r"aggregator\.patch_embed\.blocks\.", "model.backbone.model.layer."),
+            WeightRenaming(r"(model\.backbone\.model\.layer\.\d+)\.attn\.proj\.", r"\1.attention.o_proj."),
+            WeightRenaming(r"(model\.backbone\.model\.layer\.\d+)\.attn\.", r"\1.attention."),
+            WeightRenaming(r"(model\.backbone\.model\.layer\.\d+)\.ls1\.gamma", r"\1.layer_scale1.lambda1"),
+            WeightRenaming(r"(model\.backbone\.model\.layer\.\d+)\.ls2\.gamma", r"\1.layer_scale2.lambda1"),
+            WeightRenaming(r"(model\.backbone\.model\.layer\.\d+)\.mlp\.fc1\.", r"\1.mlp.up_proj."),
+            WeightRenaming(r"(model\.backbone\.model\.layer\.\d+)\.mlp\.fc2\.", r"\1.mlp.down_proj."),
+            # Aggregator
+            WeightRenaming(r"aggregator\.frame_blocks\.", "model.intraframe_layers."),
+            WeightRenaming(r"aggregator\.inter_frame_blocks\.", "model.interframe_layers."),
+            WeightRenaming(r"aggregator\.camera_token", "model.camera_token"),
+            WeightRenaming(r"aggregator\.register_token", "model.register_token"),
+            # Camera head
+            WeightRenaming(r"camera_head\.trunk\.", "camera_head.trunks."),
+            WeightRenaming(r"camera_head\.camera_branch\.0\.", "camera_head.camera_branch.fc1."),
+            WeightRenaming(r"camera_head\.camera_branch\.2\.", "camera_head.camera_branch.fc2."),
+            # Intra/inter-frame layers and camera trunks
+            WeightRenaming(
+                r"(model\.in\w+_layers\.\d+|camera_head\.trunks\.\d+)\.attn\.proj\.", r"\1.self_attn.o_proj."
+            ),
+            WeightRenaming(r"(model\.in\w+_layers\.\d+|camera_head\.trunks\.\d+)\.attn\.", r"\1.self_attn."),
+            WeightRenaming(r"(model\.in\w+_layers\.\d+|camera_head\.trunks\.\d+)\.norm1\.", r"\1.input_layernorm."),
+            WeightRenaming(
+                r"(model\.in\w+_layers\.\d+|camera_head\.trunks\.\d+)\.norm2\.", r"\1.post_attention_layernorm."
+            ),
+            WeightRenaming(r"(model\.in\w+_layers\.\d+|camera_head\.trunks\.\d+)\.ls1\.gamma", r"\1.lambda_1"),
+            WeightRenaming(r"(model\.in\w+_layers\.\d+|camera_head\.trunks\.\d+)\.ls2\.gamma", r"\1.lambda_2"),
+            # Dense head
+            WeightRenaming(r"dense_head\.projects\.", "dense_head.projections."),
+            WeightRenaming(r"dense_head\.proj\.", "dense_head.depth_proj."),
+            WeightRenaming(r"dense_head\.proj_conf\.", "dense_head.depth_proj_conf."),
+            WeightRenaming(r"dense_head\.scratch\.layer1_rn\.", "dense_head.scratch_layers.0."),
+            WeightRenaming(r"dense_head\.scratch\.layer2_rn\.", "dense_head.scratch_layers.1."),
+            WeightRenaming(r"dense_head\.scratch\.layer3_rn\.", "dense_head.scratch_layers.2."),
+            WeightRenaming(r"dense_head\.scratch\.layer4_rn\.", "dense_head.scratch_layers.3."),
+            WeightRenaming(r"dense_head\.scratch\.refinenet1\.", "dense_head.refine_layers.0."),
+            WeightRenaming(r"dense_head\.scratch\.refinenet2\.", "dense_head.refine_layers.1."),
+            WeightRenaming(r"dense_head\.scratch\.refinenet3\.", "dense_head.refine_layers.2."),
+            WeightRenaming(r"dense_head\.scratch\.refinenet4\.", "dense_head.refine_layers.3."),
+            WeightRenaming(r"resConfUnit1\.", "residual_conv_1."),
+            WeightRenaming(r"resConfUnit2\.", "residual_conv_2."),
+            # Unfused attention projections
+            WeightConverter(
+                source_patterns="attention.qkv.weight",
+                target_patterns=["attention.q_proj.weight", "attention.k_proj.weight", "attention.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="attention.qkv.bias",
+                target_patterns=["attention.q_proj.bias", "attention.k_proj.bias", "attention.v_proj.bias"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="attention.qkv.bias_mask",
+                target_patterns=[
+                    "attention.q_proj.bias_mask",
+                    "attention.k_proj.bias_mask",
+                    "attention.v_proj.bias_mask",
+                ],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="self_attn.qkv.weight",
+                target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="self_attn.qkv.bias",
+                target_patterns=["self_attn.q_proj.bias", "self_attn.k_proj.bias", "self_attn.v_proj.bias"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="self_attn.qkv.bias_mask",
+                target_patterns=[
+                    "self_attn.q_proj.bias_mask",
+                    "self_attn.k_proj.bias_mask",
+                    "self_attn.v_proj.bias_mask",
+                ],
+                operations=[Chunk(dim=0)],
+            ),
+        ],
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
         "dory": [
             LayerPairCollapse(),
@@ -1465,7 +1555,7 @@ def _build_checkpoint_conversion_mapping():
         ],
         "evolla": [WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq")],
         "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
-        "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
+        "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer\.", r"model.layer.")],
         "yolos": [
             WeightRenaming(r"encoder.mid_position_embeddings", r"encoder.interpolation.mid_position_embeddings")
         ],

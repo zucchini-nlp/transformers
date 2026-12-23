@@ -21,14 +21,106 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...backbone_utils import BackboneConfigMixin
+from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring
-from ..auto import AutoConfig
+
+
+@auto_docstring(checkpoint="facebook/vggt_omega-base")
+@strict
+class VggtOmegaDinoConfig(BackboneConfigMixin, PreTrainedConfig):
+    r"""
+    query_bias (`bool`, *optional*, defaults to `True`):
+        Whether to add a bias to the query projection.
+    key_bias (`bool`, *optional*, defaults to `False`):
+        Whether to add a bias to the key projection.
+    value_bias (`bool`, *optional*, defaults to `True`):
+        Whether to add a bias to the value projection.
+    proj_bias (`bool`, *optional*, defaults to `True`):
+        Whether to add a bias to the output projection.
+    layerscale_value (`float`, *optional*, defaults to 1.0):
+        Initial value to use for layer scale.
+    use_gated_mlp (`bool`, *optional*, defaults to `False`):
+        Whether to use the SwiGLU feedforward neural network.
+    num_register_tokens (`int`, *optional*, defaults to 0):
+        The number of register tokens.
+    pos_embed_shift (`float`, *optional*):
+        Amount to randomly shift position embedding coordinates in [-shift, shift],
+        applied only in training mode if not `None`.
+    pos_embed_jitter (`float`, *optional*):
+        Amount to randomly jitter position embedding coordinates in log-uniform value in [1/jitter, jitter],
+        applied only in training mode if not `None`.
+    pos_embed_rescale (`float`, *optional*, defaults to 2.0):
+        Amount to randomly rescale position embedding coordinates in log-uniform value in [1/rescale, rescale],
+        applied only in training mode if not `None`.
+    apply_layernorm (`bool`, *optional*, defaults to `True`):
+        Whether to apply layer normalization to the feature maps when used as backbone.
+    reshape_hidden_states (`bool`, *optional*, defaults to `True`):
+        Whether to reshape the hidden states to spatial dimensions when used as backbone.
+
+    Example:
+
+    ```python
+    >>> from transformers import VggtOmegaDinoConfig, VggtOmegaDinoModel
+
+    >>> # Initializing a DINOv3 ViT-small style configuration
+    >>> config = VggtOmegaDinoConfig()
+
+    >>> # Initializing a model (with random weights) from the config
+    >>> model = VggtOmegaDinoModel(config)
+
+    >>> # Accessing the model config
+    >>> config = model.config
+    ```"""
+
+    model_type = "vggt_omega_dino"
+
+    patch_size: int | list[int] | tuple[int, int] = 16
+
+    hidden_size: int = 1024
+    intermediate_size: int = 4096
+    num_hidden_layers: int = 24
+    num_attention_heads: int = 16
+    hidden_act: str = "gelu"
+    attention_dropout: float | int = 0.0
+    initializer_range: float = 0.02
+    layer_norm_eps: float = 1e-5
+    image_size: int | list[int] | tuple[int, int] = 224
+    num_channels: int = 3
+    query_bias: bool = True
+    key_bias: bool = True
+    value_bias: bool = True
+    proj_bias: bool = True
+    mlp_bias: bool = True
+    layerscale_value: float = 1e-5
+    drop_path_rate: float | int = 0.0
+    use_gated_mlp: bool = False
+    num_register_tokens: int = 4
+    pos_embed_shift: float | None = None
+    pos_embed_jitter: float | None = None
+    pos_embed_rescale: float | None = 2.0
+    _out_features: list[str] | None = None
+    _out_indices: list[int] | None = None
+    apply_layernorm: bool = True
+    reshape_hidden_states: bool = True
+    default_theta = 100.0
+    rope_parameters: dict | None = None
+
+    def __post_init__(self, **kwargs):
+        self.stage_names = ["stem"] + [f"stage{i}" for i in range(1, self.num_hidden_layers + 1)]
+        self.set_output_features_output_indices(
+            out_indices=kwargs.pop("out_indices", None), out_features=kwargs.pop("out_features", None)
+        )
+        super().__post_init__(**kwargs)
 
 
 @auto_docstring(checkpoint="facebook/vggt_omega-base")
 @strict
 class VggtOmegaCameraHeadConfig(PreTrainedConfig):
+    r"""
+    layerscale_value (<fill_type>):
+        <fill_docstring>
+    """
     model_type = "vggt_omega_camera_head"
 
     hidden_size: int = 2048
@@ -46,6 +138,20 @@ class VggtOmegaCameraHeadConfig(PreTrainedConfig):
 @auto_docstring(checkpoint="facebook/vggt_omega-base")
 @strict
 class VggtOmegaDenseHeadConfig(PreTrainedConfig):
+    r"""
+    fusion_hidden_size (<fill_type>):
+        <fill_docstring>
+    out_channels (<fill_type>):
+        <fill_docstring>
+    pos_embed_ratio (<fill_type>):
+        <fill_docstring>
+    frames_chunk_size (<fill_type>):
+        <fill_docstring>
+    layerscale_value (<fill_type>):
+        <fill_docstring>
+    theta (<fill_type>):
+        <fill_docstring>
+    """
     model_type = "vggt_omega_dense_head"
 
     patch_size: int = 16
@@ -74,6 +180,12 @@ class VggtOmegaDenseHeadConfig(PreTrainedConfig):
 @strict
 class VggtOmegaConfig(PreTrainedConfig):
     r"""
+    camera_head_config (<fill_type>):
+        <fill_docstring>
+    dense_head_config (<fill_type>):
+        <fill_docstring>
+    num_register_tokens (<fill_type>):
+        <fill_docstring>
     layerscale_value (`float`, *optional*, defaults to 1.0):
         Initial value to use for layer scale.
 
@@ -94,20 +206,9 @@ class VggtOmegaConfig(PreTrainedConfig):
 
     model_type = "vggt_omega"
     sub_configs_defaults = {
-        "backbone_config": SubConfigSpec(
-            config_class=AutoConfig,
-            model_type="dinov3_vit",
-            init_kwargs={
-                "hidden_size": 1024,
-                "intermediate_size": 4096,
-                "num_hidden_layers": 24,
-                "num_attention_heads": 16,
-                "num_register_tokens": 4,
-                "layerscale_value": 1e-5,
-            },
-        ),
-        "camera_head_config": SubConfigSpec(config_class=VggtOmegaCameraHeadConfig),
-        "dense_head_config": SubConfigSpec(config_class=VggtOmegaDenseHeadConfig),
+        "backbone_config": VggtOmegaDinoConfig,
+        "camera_head_config": VggtOmegaCameraHeadConfig,
+        "dense_head_config": VggtOmegaDenseHeadConfig,
     }
 
     default_theta = 100.0
@@ -153,4 +254,4 @@ class VggtOmegaConfig(PreTrainedConfig):
             )
 
 
-__all__ = ["VggtOmegaConfig"]
+__all__ = ["VggtOmegaConfig", "VggtOmegaDinoConfig"]

@@ -18,8 +18,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
@@ -29,14 +30,19 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutput
+from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
-from ...utils.generic import can_return_tuple
+from ...utils.generic import can_return_tuple, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..auto import AutoModel
-from .configuration_vggt_omega import VggtOmegaCameraHeadConfig, VggtOmegaConfig, VggtOmegaDenseHeadConfig
+from .configuration_vggt_omega import (
+    VggtOmegaCameraHeadConfig,
+    VggtOmegaConfig,
+    VggtOmegaDenseHeadConfig,
+    VggtOmegaDinoConfig,
+)
 
 
 @auto_docstring
@@ -52,6 +58,440 @@ class VggtOmegaModelOutputForDepthPrediction(BaseModelOutput):
     pose_encodings: torch.Tensor | None = None
     depth: torch.Tensor | None = None
     depth_conf: torch.Tensor | None = None
+
+
+class VggtOmegaDinoRotaryEmbedding(nn.Module):
+    """
+    Simple axial 2D rope with same freqs used for H and W grids. The freqs are
+    pre-computed using `head-dim//4` which is later used to concat H and W positions.
+    The final angles rotate over the whole head dim, no partial rotation involved.
+    """
+
+    def __init__(self, config: VggtOmegaDinoConfig):
+        super().__init__()
+        self.config = config
+
+        self.rope_type = self.config.rope_parameters["rope_type"]
+        rope_init_fn: Callable = self.compute_axial_rope_parameters
+        if self.rope_type != "axial":
+            raise ValueError(f"{self.__class__.__name__} supports only axial rope, but requested {self.rope_type}")
+        inv_freq, self.attention_scaling = rope_init_fn(self.config)
+
+        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
+        self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
+
+    @staticmethod
+    def compute_axial_rope_parameters(config: VggtOmegaDinoConfig, **kwargs) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the axial RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.rope_parameters["rope_theta"]
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        spatial_dim = dim // 2
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+        inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
+        return inv_freq, attention_factor
+
+    def forward(self, x, position_ids):
+        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
+        freqs = 2 * math.pi * position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        cos = freqs.cos() * self.attention_scaling
+        sin = freqs.sin() * self.attention_scaling
+
+        cos = self.recomposition_frequencies(cos)
+        sin = self.recomposition_frequencies(sin)
+        return cos, sin
+
+    def recomposition_frequencies(self, freq):
+        """
+        Recompose the frequencies into the final spatial layout used per each grid.
+        """
+        freq = freq.flatten(1)
+        return torch.cat([freq, freq], dim=-1)
+
+
+class VggtOmegaDinoLinearMaskedBias(nn.Linear):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        out_features = self.out_features
+        if self.bias is not None:
+            bias_mask = torch.ones_like(self.bias)
+            bias_mask[out_features // 3 : 2 * out_features // 3].fill_(0)
+            self.bias_mask = nn.Buffer(bias_mask, persistent=True)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        masked_bias = None
+        if self.bias is not None:
+            masked_bias = self.bias * self.bias_mask.to(self.bias.dtype)
+        return torch.nn.functional.linear(input, self.weight, masked_bias)
+
+
+def rotate_half(x):
+    """Rotates half the hidden dims of the input."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    orig_dtype = q.dtype
+    q, k = q.float(), k.float()
+
+    # Keep the prefix camera/register tokens unrotated
+    rotary_len = cos.shape[0]
+    q_prefix, q_rot = q[..., :-rotary_len, :], q[..., -rotary_len:, :]
+    k_prefix, k_rot = k[..., :-rotary_len, :], k[..., -rotary_len:, :]
+    q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
+    k_embed = (k_rot * cos) + (rotate_half(k_rot) * sin)
+
+    # Concatenate back to full shape
+    q_embed = torch.cat([q_prefix, q_embed], dim=-2)
+    k_embed = torch.cat([k_prefix, k_embed], dim=-2)
+    return q_embed.to(orig_dtype), k_embed.to(orig_dtype)
+
+
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float | None = None,
+    dropout: float = 0.0,
+    **kwargs: Unpack[TransformersKwargs],
+):
+    if scaling is None:
+        scaling = query.size(-1) ** -0.5
+
+    # Take the dot product between "query" and "key" to get the raw attention scores.
+    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
+
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+
+    attn_output = torch.matmul(attn_weights, value)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
+
+
+class VggtOmegaDinoAttention(nn.Module):
+    """
+    Multi-headed attention compatible with ALL_ATTENTION_FUNCTIONS.
+    """
+
+    def __init__(self, config: VggtOmegaDinoConfig):
+        super().__init__()
+        self.config = config
+        self.embed_dim = config.hidden_size
+        self.num_heads = config.num_attention_heads
+        self.head_dim = self.embed_dim // self.num_heads
+        self.is_causal = False
+
+        self.scaling = self.head_dim**-0.5
+        self.is_causal = False
+
+        self.dropout = config.attention_dropout
+        self.k_proj = VggtOmegaDinoLinearMaskedBias(self.embed_dim, self.embed_dim, bias=config.key_bias)
+        self.v_proj = VggtOmegaDinoLinearMaskedBias(self.embed_dim, self.embed_dim, bias=config.value_bias)
+        self.q_proj = VggtOmegaDinoLinearMaskedBias(self.embed_dim, self.embed_dim, bias=config.query_bias)
+        self.o_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=config.proj_bias)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Input shape: Batch x Time x Channel"""
+
+        batch_size, patches, _ = hidden_states.size()
+
+        query_states = self.q_proj(hidden_states)
+        key_states = self.k_proj(hidden_states)
+        value_states = self.v_proj(hidden_states)
+
+        query_states = query_states.view(batch_size, patches, self.num_heads, self.head_dim).transpose(1, 2)
+        key_states = key_states.view(batch_size, patches, self.num_heads, self.head_dim).transpose(1, 2)
+        value_states = value_states.view(batch_size, patches, self.num_heads, self.head_dim).transpose(1, 2)
+
+        cos, sin = position_embeddings
+        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.dropout,
+            scaling=self.scaling,
+            **kwargs,
+        )
+
+        attn_output = attn_output.reshape(batch_size, patches, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+
+        return attn_output, attn_weights
+
+
+class VggtOmegaDinoLayerScale(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        self.lambda1 = nn.Parameter(config.layerscale_value * torch.ones(config.hidden_size))
+
+    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        return hidden_state * self.lambda1
+
+
+class VggtOmegaDinoEmbeddings(nn.Module):
+    """
+    Construct the CLS token, mask token, position and patch embeddings.
+    """
+
+    def __init__(self, config: VggtOmegaDinoConfig):
+        super().__init__()
+        self.config = config
+        self.cls_token = nn.Parameter(torch.randn(1, 1, config.hidden_size))
+        self.mask_token = nn.Parameter(torch.zeros(1, config.hidden_size))
+        self.register_tokens = nn.Parameter(torch.empty(1, config.num_register_tokens, config.hidden_size))
+        self.patch_embeddings = nn.Conv2d(
+            config.num_channels, config.hidden_size, kernel_size=config.patch_size, stride=config.patch_size
+        )
+
+    def forward(self, pixel_values: torch.Tensor, bool_masked_pos: torch.Tensor | None = None) -> torch.Tensor:
+        batch_size = pixel_values.shape[0]
+        target_dtype = self.patch_embeddings.weight.dtype
+
+        # (batch_size, num_channels, height, width) -> (batch_size, num_patches, hidden_size)
+        patch_embeddings = self.patch_embeddings(pixel_values.to(dtype=target_dtype))
+        patch_embeddings = patch_embeddings.flatten(2).transpose(1, 2)
+
+        if bool_masked_pos is not None:
+            mask_token = self.mask_token.to(patch_embeddings.dtype)
+            patch_embeddings = torch.where(bool_masked_pos.unsqueeze(-1), mask_token, patch_embeddings)
+
+        # Add CLS and register tokens
+        cls_token = self.cls_token.expand(batch_size, -1, -1)
+        register_tokens = self.register_tokens.expand(batch_size, -1, -1)
+        embeddings = torch.cat([cls_token, register_tokens, patch_embeddings], dim=1)
+
+        return embeddings
+
+
+class VggtOmegaDinoPreTrainedModel(PreTrainedModel):
+    def _init_weights(self, module) -> None:
+        PreTrainedModel._init_weights(self, module)
+        if isinstance(module, (nn.Linear, nn.Conv2d)):
+            init.trunc_normal_(module.weight, mean=0.0, std=self.config.initializer_range)
+            if module.bias is not None:
+                init.zeros_(module.bias)
+        elif isinstance(module, VggtOmegaDinoEmbeddings):
+            init.trunc_normal_(module.cls_token, mean=0.0, std=self.config.initializer_range)
+            if module.config.num_register_tokens > 0:
+                init.trunc_normal_(module.register_tokens, mean=0.0, std=self.config.initializer_range)
+            init.zeros_(module.mask_token)
+        elif isinstance(module, VggtOmegaDinoLayerScale):
+            init.constant_(module.lambda1, self.config.layerscale_value)
+
+
+class VggtOmegaDinoMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.intermediate_size
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.up_proj(x)))
+
+
+class VggtOmegaDinoGatedMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.intermediate_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return down_proj
+
+
+class VggtOmegaDinoDropPath(nn.Module):
+    """Stochastic depth (DropPath) per sample, for residual blocks.
+
+    Identity when ``drop_prob`` is 0 or outside training. See `Deep Networks with Stochastic Depth
+    <https://arxiv.org/abs/1603.09382>`_.
+    """
+
+    def __init__(self, drop_prob: float = 0.0) -> None:
+        super().__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob == 0.0 or not self.training:
+            return hidden_states
+        keep_prob = 1 - self.drop_prob
+        shape = (hidden_states.shape[0],) + (1,) * (hidden_states.ndim - 1)
+        random_tensor = torch.rand(shape, dtype=hidden_states.dtype, device=hidden_states.device)
+        random_tensor = torch.floor(random_tensor + keep_prob)
+        return hidden_states.div(keep_prob) * random_tensor
+
+    def extra_repr(self) -> str:
+        return f"p={self.drop_prob}"
+
+
+class VggtOmegaDinoLayer(GradientCheckpointingLayer):
+    """This corresponds to the Block class in the original implementation."""
+
+    def __init__(self, config: VggtOmegaDinoConfig):
+        super().__init__()
+
+        self.norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.attention = VggtOmegaDinoAttention(config)
+        self.layer_scale1 = VggtOmegaDinoLayerScale(config)
+        self.drop_path = VggtOmegaDinoDropPath(config.drop_path_rate) if config.drop_path_rate > 0.0 else nn.Identity()
+
+        self.norm2 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+
+        if config.use_gated_mlp:
+            self.mlp = VggtOmegaDinoGatedMLP(config)
+        else:
+            self.mlp = VggtOmegaDinoMLP(config)
+        self.layer_scale2 = VggtOmegaDinoLayerScale(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Attention with residual connection
+        residual = hidden_states
+        hidden_states = self.norm1(hidden_states)
+        hidden_states, _ = self.attention(
+            hidden_states,
+            attention_mask=attention_mask,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        hidden_states = self.layer_scale1(hidden_states)
+        hidden_states = self.drop_path(hidden_states) + residual
+
+        # MLP with residual connection
+        residual = hidden_states
+        hidden_states = self.norm2(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.layer_scale2(hidden_states)
+        hidden_states = self.drop_path(hidden_states) + residual
+
+        return hidden_states
+
+
+class VggtOmegaDinoEncoder(VggtOmegaDinoPreTrainedModel):
+    def __init__(self, config: VggtOmegaDinoConfig):
+        super().__init__(config)
+        self.layer = nn.ModuleList([VggtOmegaDinoLayer(config) for _ in range(config.num_hidden_layers)])
+        self.post_init()
+
+    @merge_with_config_defaults
+    @capture_outputs(tie_last_hidden_states=False)
+    @auto_docstring
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutput:
+        for layer_module in self.layer:
+            hidden_states = layer_module(hidden_states, position_embeddings=position_embeddings, **kwargs)
+        return BaseModelOutput(last_hidden_state=hidden_states)
+
+
+@auto_docstring
+class VggtOmegaDinoModel(VggtOmegaDinoPreTrainedModel):
+    def __init__(self, config: VggtOmegaDinoConfig):
+        super().__init__(config)
+        self.embeddings = VggtOmegaDinoEmbeddings(config)
+        self.rotary_emb = VggtOmegaDinoRotaryEmbedding(config)
+        self.model = VggtOmegaDinoEncoder(config)
+        self.norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        # Initialize weights and apply final processing
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.embeddings.patch_embeddings
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPooling:
+        pixel_values = pixel_values.to(self.embeddings.patch_embeddings.weight.dtype)
+        hidden_states = self.embeddings(pixel_values)
+        position_ids = self.precompute_positions().to(hidden_states.device)
+        position_embeddings = self.rotary_emb(pixel_values, position_ids)
+
+        encoder_outputs: BaseModelOutput = self.model(hidden_states, position_embeddings=position_embeddings, **kwargs)
+        sequence_output = self.norm(encoder_outputs.last_hidden_state)
+        pooled_output = sequence_output[:, 0, :]
+        return BaseModelOutputWithPooling(
+            last_hidden_state=sequence_output,
+            pooler_output=pooled_output,
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
+        )
+
+    def precompute_positions(self):
+        height, width = (
+            self.config.image_size
+            if isinstance(self.config.image_size, Iterable)
+            else (self.config.image_size, self.config.image_size)
+        )
+        patch_height, patch_width = (
+            self.config.patch_size
+            if isinstance(self.config.patch_size, Iterable)
+            else (self.config.patch_size, self.config.patch_size)
+        )
+
+        height, width = height // patch_height, width // patch_width
+
+        hpos_ids, wpos_ids = torch.meshgrid(
+            torch.arange(height),
+            torch.arange(width),
+            indexing="ij",
+        )
+        position_ids = torch.stack([hpos_ids.flatten(), wpos_ids.flatten()], dim=-1)
+        position_ids = 2 * (position_ids.float() + 0.5) / max(height, width) - 1
+        return position_ids
 
 
 class VggtOmegaRotaryEmbedding(nn.Module):
@@ -111,71 +551,20 @@ class VggtOmegaRotaryEmbedding(nn.Module):
         return torch.cat([freq, freq], dim=-1)
 
 
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def apply_rotary_pos_emb(
-    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    orig_dtype = q.dtype
-    q, k = q.float(), k.float()
-
-    # Keep the prefix camera/register tokens unrotated
-    rotary_len = cos.shape[0]
-    q_prefix, q_rot = q[..., :-rotary_len, :], q[..., -rotary_len:, :]
-    k_prefix, k_rot = k[..., :-rotary_len, :], k[..., -rotary_len:, :]
-    q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
-    k_embed = (k_rot * cos) + (rotate_half(k_rot) * sin)
-
-    # Concatenate back to full shape
-    q_embed = torch.cat([q_prefix, q_embed], dim=-2)
-    k_embed = torch.cat([k_prefix, k_embed], dim=-2)
-    return q_embed.to(orig_dtype), k_embed.to(orig_dtype)
-
-
 class VggtOmegaLinearMaskedBias(nn.Linear):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         out_features = self.out_features
-        bias_mask = torch.ones_like(self.bias)
-        bias_mask[out_features // 3 : 2 * out_features // 3].fill_(0)
-        self.bias_mask = nn.Buffer(bias_mask, persistent=False)
+        if self.bias is not None:
+            bias_mask = torch.ones_like(self.bias)
+            bias_mask[out_features // 3 : 2 * out_features // 3].fill_(0)
+            self.bias_mask = nn.Buffer(bias_mask, persistent=True)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        masked_bias = self.bias * self.bias_mask.to(self.bias.dtype)
+        masked_bias = None
+        if self.bias is not None:
+            masked_bias = self.bias * self.bias_mask.to(self.bias.dtype)
         return torch.nn.functional.linear(input, self.weight, masked_bias)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float | None = None,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
-):
-    if scaling is None:
-        scaling = query.size(-1) ** -0.5
-
-    # Take the dot product between "query" and "key" to get the raw attention scores.
-    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
-
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-
-    attn_output = torch.matmul(attn_weights, value)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
 
 
 class VggtOmegaAttention(nn.Module):
@@ -400,7 +789,7 @@ class VggtOmegaPreTrainedModel(PreTrainedModel):
             register_token = torch.empty(1, 2, module.config.num_register_tokens, module.config.hidden_size)
             init.copy_(module.camera_token, camera_token)
             init.copy_(module.register_token, register_token)
-        elif isinstance(module, VggtOmegaPositionEmbedding):
+        if isinstance(module, VggtOmegaPositionEmbedding):
             for dim in module.config.out_channels:
                 inv_freq = module.compute_inv_freq(dim, module.config.theta)
                 init.copy_(getattr(module, f"inv_freq_{dim}"), inv_freq)
@@ -536,40 +925,11 @@ class VggtOmegaPositionEmbedding(nn.Module):
     def forward(self, hiden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         # (..., 2, embed_dim // 4): the same frequencies for rows (index 0) and columns (index 1)
         dim = hiden_states.shape[1]
-        inv_freq = getattr(self, f"inv_freq_{dim}")
+        inv_freq = getattr(self, f"inv_freq_{dim}").to(device=hiden_states.device, dtype=torch.float)
         freqs = position_ids[..., None].float() * inv_freq
         cos, sin = freqs.cos(), freqs.sin()
         pos_embeds = torch.cat([sin, cos], dim=-1).flatten(-2) * self.config.pos_embed_ratio
         return hiden_states + pos_embeds.permute(2, 0, 1)
-
-
-def get_normalized_vision_position_ids(height: int, width: int, dtype=None, device=None) -> torch.Tensor:
-    """
-    Create a normalized UV grid of shape (width, height, 2).
-
-    The grid spans horizontally and vertically according to an aspect ratio,
-    ensuring the top-left corner is at (-x_span, -y_span) and the bottom-right
-    corner is at (x_span, y_span), normalized by the diagonal of the plane.
-    """
-    aspect_ratio = float(width) / float(height)
-
-    # Compute normalized spans for X and Y
-    diag_factor = (aspect_ratio**2 + 1.0) ** 0.5
-    span_x = aspect_ratio / diag_factor
-    span_y = 1.0 / diag_factor
-
-    # Establish the linspace boundaries
-    left_x = -span_x * (width - 1) / width
-    right_x = span_x * (width - 1) / width
-    top_y = -span_y * (height - 1) / height
-    bottom_y = span_y * (height - 1) / height
-
-    x_coords = torch.linspace(left_x, right_x, steps=width, dtype=dtype, device=device)
-    y_coords = torch.linspace(top_y, bottom_y, steps=height, dtype=dtype, device=device)
-    hpos_ids, wpos_ids = torch.meshgrid(x_coords, y_coords, indexing="xy")
-    position_ids = torch.stack((hpos_ids, wpos_ids), dim=-1)
-
-    return position_ids
 
 
 class VggtOmegaResidualConvolution(nn.Module):
@@ -611,6 +971,35 @@ class VggtOmegaFeatureFusion(nn.Module):
             )
 
         return self.out_conv(hidden_states)
+
+
+def get_normalized_vision_position_ids(
+    height: int, width: int, aspect_ratio: float, dtype=None, device=None
+) -> torch.Tensor:
+    """
+    Create a normalized UV grid of shape (width, height, 2).
+
+    The grid spans horizontally and vertically according to an aspect ratio,
+    ensuring the top-left corner is at (-x_span, -y_span) and the bottom-right
+    corner is at (x_span, y_span), normalized by the diagonal of the plane.
+    """
+    # Compute normalized spans for X and Y
+    diag_factor = (aspect_ratio**2 + 1.0) ** 0.5
+    span_x = aspect_ratio / diag_factor
+    span_y = 1.0 / diag_factor
+
+    # Establish the linspace boundaries
+    left_x = -span_x * (width - 1) / width
+    right_x = span_x * (width - 1) / width
+    top_y = -span_y * (height - 1) / height
+    bottom_y = span_y * (height - 1) / height
+
+    x_coords = torch.linspace(left_x, right_x, steps=width, dtype=dtype, device=device)
+    y_coords = torch.linspace(top_y, bottom_y, steps=height, dtype=dtype, device=device)
+    hpos_ids, wpos_ids = torch.meshgrid(x_coords, y_coords, indexing="xy")
+    position_ids = torch.stack((hpos_ids, wpos_ids), dim=-1)
+
+    return position_ids
 
 
 class VggtOmegaDenseHead(VggtOmegaPreTrainedModel):
@@ -674,7 +1063,10 @@ class VggtOmegaDenseHead(VggtOmegaPreTrainedModel):
 
     def forward(self, hidden_states: list[torch.Tensor], height: int, width: int) -> torch.Tensor:
         patch_h, patch_w = height // self.config.patch_size, width // self.config.patch_size
-        position_ids = get_normalized_vision_position_ids(patch_h, patch_w)
+        aspect_ratio = float(width) / float(height)
+        position_ids = get_normalized_vision_position_ids(
+            patch_h, patch_w, aspect_ratio=aspect_ratio, device=hidden_states[0].device
+        )
 
         multi_scale_features = []
         for feature_idx, x in enumerate(hidden_states):
@@ -691,12 +1083,15 @@ class VggtOmegaDenseHead(VggtOmegaPreTrainedModel):
 
         out = None
         for i, feature in reversed(list(enumerate(multi_scale_features))):
-            size = multi_scale_features[i - 1].shape[2:] if i - 1 > 0 else feature.shape[2:]
+            size = multi_scale_features[i - 1].shape[2:] if i - 1 >= 0 else feature.shape[2:]
             if out is None:
                 out = self.refine_layers[i](feature, size=size)
             else:
                 out = self.refine_layers[i](out, residual=feature, size=size)
 
+        position_ids = get_normalized_vision_position_ids(
+            out.shape[-2], out.shape[-1], aspect_ratio=aspect_ratio, device=out.device
+        )
         fused_embeds = self.pos_embeddings(out, position_ids)
         depth_logits = self.depth_proj(fused_embeds)
         depth_logits = torch.nn.functional.pixel_shuffle(depth_logits, self.final_shuffle_factor)
@@ -750,9 +1145,9 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
             for idx, (frame_hidden, hidden) in enumerate(zip(outputs.frame_hidden_states, outputs.hidden_states))
             if idx in self.out_indices
         ]
-        patch_tokens = [state[:, :, self.patch_token_start:] for state in combined_filtered_states]
+        patch_tokens = [state[:, :, self.patch_token_start :] for state in combined_filtered_states]
 
-        camera_and_register_tokens = combined_filtered_states[-1][:, :, :self.patch_token_start]
+        camera_and_register_tokens = combined_filtered_states[-1][:, :, : self.patch_token_start]
         pose_encodings = self.camera_head(camera_and_register_tokens)
         depth, depth_conf = self.dense_head(patch_tokens, height=height, width=width)
 
@@ -766,4 +1161,4 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
         )
 
 
-__all__ = ["VggtOmegaForForDepthPrediction", "VggtOmegaModel", "VggtOmegaPreTrainedModel"]
+__all__ = ["VggtOmegaForForDepthPrediction", "VggtOmegaModel", "VggtOmegaDinoModel", "VggtOmegaPreTrainedModel"]
