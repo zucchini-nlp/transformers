@@ -298,12 +298,7 @@ class VggtOmegaDinoPreTrainedModel(PreTrainedModel):
 
 
 class VggtOmegaDinoModel(DINOv3ViTModel):
-    def precompute_positions(self):
-        height, width = (
-            self.config.image_size
-            if isinstance(self.config.image_size, Iterable)
-            else (self.config.image_size, self.config.image_size)
-        )
+    def precompute_positions(self, height, width):
         patch_height, patch_width = (
             self.config.patch_size
             if isinstance(self.config.patch_size, Iterable)
@@ -326,9 +321,10 @@ class VggtOmegaDinoModel(DINOv3ViTModel):
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
+        height, width = pixel_values.shape[2:]
         pixel_values = pixel_values.to(self.embeddings.patch_embeddings.weight.dtype)
         hidden_states = self.embeddings(pixel_values)
-        position_ids = self.precompute_positions().to(hidden_states.device)
+        position_ids = self.precompute_positions(height, width).to(device=hidden_states.device)
         position_embeddings = self.rotary_emb(pixel_values, position_ids)
 
         encoder_outputs: BaseModelOutput = self.model(hidden_states, position_embeddings=position_embeddings, **kwargs)
@@ -679,8 +675,8 @@ class VggtOmegaPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _can_compile_fullgraph = True
     _can_record_outputs = {
-        "hidden_states": VggtOmegaEncoderLayer,
-        "frame_hidden_states": OutputRecorder(VggtOmegaAlternatingEncoderLayer, index=0),
+        "frame_hidden_states": VggtOmegaEncoderLayer,
+        "hidden_states": OutputRecorder(VggtOmegaAlternatingEncoderLayer, index=0),
         "attentions": VggtOmegaAttention,
     }
 
@@ -1042,10 +1038,12 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
             **kwargs,
         )
 
+        # we need to add 1 for `hidden_states` as it also captures the raw input embeddings!
         combined_filtered_states = [
-            torch.cat([frame_hidden, hidden], dim=-1).unflatten(0, (batch_size, num_frames)).float()
-            for idx, (frame_hidden, hidden) in enumerate(zip(outputs.frame_hidden_states, outputs.hidden_states))
-            if idx in self.out_indices
+            torch.cat([outputs.frame_hidden_states[idx], outputs.hidden_states[idx + 1]], dim=-1)
+            .unflatten(0, (batch_size, num_frames))
+            .float()
+            for idx in self.out_indices
         ]
         patch_tokens = [state[:, :, self.patch_token_start :] for state in combined_filtered_states]
 

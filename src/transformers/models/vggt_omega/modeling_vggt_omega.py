@@ -455,6 +455,11 @@ class VggtOmegaDinoModel(VggtOmegaDinoPreTrainedModel):
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
+        r"""
+        bool_masked_pos (`torch.BoolTensor` of shape `(batch_size, sequence_length)`):
+            Boolean masked positions. Indicates which patches are masked (1) and which aren't (0). Only relevant for
+            pre-training.
+        """
         height, width = pixel_values.shape[2:]
         pixel_values = pixel_values.to(self.embeddings.patch_embeddings.weight.dtype)
         hidden_states = self.embeddings(pixel_values)
@@ -773,8 +778,8 @@ class VggtOmegaPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _can_compile_fullgraph = True
     _can_record_outputs = {
-        "hidden_states": VggtOmegaEncoderLayer,
-        "frame_hidden_states": OutputRecorder(VggtOmegaAlternatingEncoderLayer, index=0),
+        "frame_hidden_states": VggtOmegaEncoderLayer,
+        "hidden_states": OutputRecorder(VggtOmegaAlternatingEncoderLayer, index=0),
         "attentions": VggtOmegaAttention,
     }
 
@@ -1136,10 +1141,12 @@ class VggtOmegaForForDepthPrediction(VggtOmegaPreTrainedModel):
             **kwargs,
         )
 
+        # we need to add 1 for `hidden_states` as it also captures the raw input embeddings!
         combined_filtered_states = [
-            torch.cat([frame_hidden, hidden], dim=-1).unflatten(0, (batch_size, num_frames)).float()
-            for idx, (frame_hidden, hidden) in enumerate(zip(outputs.frame_hidden_states, outputs.hidden_states))
-            if idx in self.out_indices
+            torch.cat([outputs.frame_hidden_states[idx], outputs.hidden_states[idx + 1]], dim=-1)
+            .unflatten(0, (batch_size, num_frames))
+            .float()
+            for idx in self.out_indices
         ]
         patch_tokens = [state[:, :, self.patch_token_start :] for state in combined_filtered_states]
 
