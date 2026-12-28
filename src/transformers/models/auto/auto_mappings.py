@@ -1608,6 +1608,7 @@ IMAGE_PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("ultravbert", {"torchvision": "UltraVBertImageProcessor"}),
         ("unlimited_ocr", {"torchvision": "UnlimitedOcrImageProcessor"}),
         ("uvdoc", {"torchvision": "UVDocImageProcessor"}),
+        ("vggt_omega", {"torchvision": "VggtOmegaImageProcessor"}),
         ("video_llama_3", {"pil": "VideoLlama3ImageProcessorPil", "torchvision": "VideoLlama3ImageProcessor"}),
         ("videomae", {"pil": "VideoMAEImageProcessorPil", "torchvision": "VideoMAEImageProcessor"}),
         ("vilt", {"pil": "ViltImageProcessorPil", "torchvision": "ViltImageProcessor"}),

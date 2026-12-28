@@ -17,19 +17,31 @@ import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
+from torchvision.transforms.v2 import functional as tvF
 
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig
+from ...image_processing_backends import TorchvisionBackend
+from ...image_processing_utils import BatchFeature
+from ...image_transforms import group_images_by_shape, reorder_images
+from ...image_utils import (
+    IMAGENET_DEFAULT_MEAN,
+    IMAGENET_DEFAULT_STD,
+    ImageInput,
+    PILImageResampling,
+    SizeDict,
+)
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
-from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring
+from ...processing_utils import ImagesKwargs, Unpack
+from ...utils import TensorType, TransformersKwargs, auto_docstring
 from ...utils.generic import can_return_tuple
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..auto import AutoModel
@@ -40,6 +52,163 @@ from ..dinov3_vit.modeling_dinov3_vit import (
     DINOv3ViTLayerScale,
     DINOv3ViTModel,
 )
+
+
+class VggtOmegaImageProcessorKwargs(ImagesKwargs, total=False):
+    r"""
+    patch_size (`int`, *optional*, defaults to 16):
+        The spatial patch size of the vision encoder.
+    resize_mode (`str`, *optional*, defaults to `'balanced'`):
+        Resizing mode, if `balanced` total token count is kept close to
+        `size['longest_edge']**2` and if `max_size` the longest side is resized
+        to `size['longest_edge']`.
+    """
+
+    patch_size: int
+    resize_mode: str
+
+
+def balanced_target_shape(aspect_ratio, image_resolution, patch_size):
+    token_number = (image_resolution // patch_size) ** 2
+    w_patches = np.sqrt(token_number / aspect_ratio)
+    h_patches = token_number / w_patches
+    w_patches = max(1, int(np.round(w_patches)))
+    h_patches = max(1, int(np.round(h_patches)))
+    return h_patches * patch_size, w_patches * patch_size
+
+
+def max_size_target_shape(aspect_ratio, image_resolution, patch_size):
+    if aspect_ratio >= 1.0:
+        height = image_resolution
+        width = max(patch_size, int(np.round(float(image_resolution / aspect_ratio) / patch_size)) * patch_size)
+    else:
+        width = image_resolution
+        height = max(patch_size, int(np.round(float(image_resolution * aspect_ratio) / patch_size)) * patch_size)
+    return height, width
+
+
+@auto_docstring
+class VggtOmegaImageProcessor(TorchvisionBackend):
+    do_center_crop = True
+    do_resize = True
+    resample = PILImageResampling.BICUBIC
+    size = {"longest_edge": 512}
+    do_rescale = True
+    do_normalize = True
+    do_pad = True
+    image_mean = IMAGENET_DEFAULT_MEAN
+    image_std = IMAGENET_DEFAULT_STD
+    do_convert_rgb = True
+    patch_size = 16
+    resize_mode = "balanced"
+    valid_kwargs = VggtOmegaImageProcessorKwargs
+
+    def __init__(self, **kwargs: Unpack[VggtOmegaImageProcessorKwargs]):
+        super().__init__(**kwargs)
+
+    def _validate_preprocess_kwargs(self, do_center_crop: bool | None = None, **kwargs):
+        # do not pass `do_center_crop` since cropping is dynamic and requires no `crop_sizde`
+        super()._validate_preprocess_kwargs(**kwargs)
+
+    def crop_to_supported_aspect_ratio(self, images: torch.Tensor, min_aspect_ratio=0.5, max_aspect_ratio=2.0):
+        height, width = images.shape[-2:]
+        aspect_ratio = height / max(width, 1)
+
+        if aspect_ratio < min_aspect_ratio:  # too wide
+            crop_width = min(width, max(1, round(height / min_aspect_ratio)))
+            left = (width - crop_width) // 2
+            images = images[..., :, left : left + crop_width]
+        elif aspect_ratio > max_aspect_ratio:  # too tall
+            crop_height = min(height, max(1, round(width * max_aspect_ratio)))
+            top = (height - crop_height) // 2
+            images = images[..., top : top + crop_height, :]
+
+        return images
+
+    @auto_docstring
+    def preprocess(
+        self,
+        images: ImageInput,
+        **kwargs: Unpack[VggtOmegaImageProcessorKwargs],
+    ) -> BatchFeature:
+        return super().preprocess(images, **kwargs)
+
+    def resize(
+        self,
+        images: "torch.Tensor",
+        size: SizeDict,
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
+        patch_size: int,
+        resize_mode: str,
+        **kwargs,
+    ) -> "torch.Tensor":
+        height, width = images.shape[-2:]
+        aspect_ratio = height / max(width, 1)
+
+        if resize_mode == "balanced":
+            resized_height, resized_width = balanced_target_shape(aspect_ratio, size["longest_edge"], patch_size)
+        elif resize_mode == "max_size":
+            resized_height, resized_width = max_size_target_shape(aspect_ratio, size["longest_edge"], patch_size)
+
+        return super().resize(
+            image=images,
+            size=SizeDict(height=resized_height, width=resized_width),
+            resample=resample,
+        )
+
+    def _preprocess(
+        self,
+        images: list["torch.Tensor"],
+        do_resize: bool,
+        size: SizeDict,
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
+        do_center_crop: bool,
+        do_rescale: bool,
+        rescale_factor: float,
+        do_normalize: bool,
+        do_pad: bool,
+        image_mean: float | list[float] | None,
+        image_std: float | list[float] | None,
+        patch_size: int,
+        resize_mode: str,
+        disable_grouping: bool | None,
+        return_tensors: str | TensorType | None,
+        **kwargs,
+    ) -> BatchFeature:
+        grouped_images, grouped_images_index = group_images_by_shape(images, disable_grouping=disable_grouping)
+        resized_images_grouped = {}
+        for shape, stacked_images in grouped_images.items():
+            if do_center_crop:
+                stacked_images = self.crop_to_supported_aspect_ratio(stacked_images)
+            if do_resize:
+                stacked_images = self.resize(
+                    images=stacked_images,
+                    size=size,
+                    resample=resample,
+                    patch_size=patch_size,
+                    resize_mode=resize_mode,
+                )
+            resized_images_grouped[shape] = stacked_images
+        resized_images = reorder_images(resized_images_grouped, grouped_images_index)
+
+        grouped_images, grouped_images_index = group_images_by_shape(resized_images, disable_grouping=disable_grouping)
+        processed_images_grouped = {}
+        for shape, stacked_images in grouped_images.items():
+            stacked_images = self.rescale_and_normalize(
+                stacked_images, do_rescale, rescale_factor, do_normalize, image_mean, image_std
+            )
+            processed_images_grouped[shape] = stacked_images
+
+        processed_images = reorder_images(processed_images_grouped, grouped_images_index)
+        image_sizes = [list(image.shape[-2:]) for image in processed_images]
+        if do_pad:
+            # TODO: patcify and return real image sizes for batch processing
+            processed_images = self.pad(processed_images, fill_value=1.0, disable_grouping=disable_grouping)
+            processed_images = torch.stack(processed_images, dim=0)
+
+        return BatchFeature(
+            data={"pixel_values": processed_images, "image_sizes": image_sizes}, tensor_type=return_tensors
+        )
 
 
 @auto_docstring(checkpoint="facebook/vggt_omega-base")
@@ -699,7 +868,7 @@ class VggtOmegaModel(VggtOmegaPreTrainedModel):
         super().__init__(config)
         self.config = config
         self.patch_size = self.config.backbone_config.patch_size
-        self.backbone = AutoModel.from_config(config.backbone_config)
+        self.backbone = VggtOmegaDinoModel(config.backbone_config)
         self.intraframe_layers = nn.ModuleList(
             [VggtOmegaEncoderLayer(config) for _ in range(config.num_hidden_layers)]
         )
@@ -1068,4 +1237,5 @@ __all__ = [
     "VggtOmegaModel",
     "VggtOmegaDinoModel",
     "VggtOmegaPreTrainedModel",
+    "VggtOmegaImageProcessor",
 ]

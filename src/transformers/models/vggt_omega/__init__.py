@@ -25,6 +25,7 @@ from ...utils.import_utils import define_import_structure
 
 if TYPE_CHECKING:
     from .configuration_vggt_omega import *
+    from .image_processing_vggt_omega import *
     from .modeling_vggt_omega import *
 else:
     import sys

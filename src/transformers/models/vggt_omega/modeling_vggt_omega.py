@@ -802,7 +802,7 @@ class VggtOmegaModel(VggtOmegaPreTrainedModel):
         super().__init__(config)
         self.config = config
         self.patch_size = self.config.backbone_config.patch_size
-        self.backbone = AutoModel.from_config(config.backbone_config)
+        self.backbone = VggtOmegaDinoModel(config.backbone_config)
         self.intraframe_layers = nn.ModuleList(
             [VggtOmegaEncoderLayer(config) for _ in range(config.num_hidden_layers)]
         )
